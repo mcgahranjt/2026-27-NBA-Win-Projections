@@ -492,17 +492,22 @@ def team_lineups(day, team_ids, log, inj, prev1, vb):
     return players, lineup, no_show_list
 
 
-def lineup_adjustment(lineup, team_id):
+def lineup_parts(lineup, team_id):
     """
-    Offense and defense change (per 100 possessions) from who is playing and how much, versus the
-    lineup the team rating was built on: each player's BPM x (today's minutes - minutes in the rating) / 48,
-    split into offense and defense with part of last season's OBPM-DBPM balance (LINEUP_SPLIT).
+    Change (per 100 possessions) from who is playing and how much, versus the lineup the team rating
+    was built on, before it is split into offense and defense. Each player counts
+    (today's minutes - minutes in the rating) / 48 times his BPM (first number) and times last
+    season's OBPM-DBPM balance (second number).
     """
     d = lineup[lineup.TEAM_ID == team_id]
     delta = LINEUP_WEIGHT * (d.exp_min - d.assumed_min) / 48
-    off = d.bpm / 2 + LINEUP_SPLIT * d.bal / 2
-    dfn = d.bpm / 2 - LINEUP_SPLIT * d.bal / 2
-    return float((off * delta).sum()), float((dfn * delta).sum())
+    return float((d.bpm * delta).sum()), float((d.bal * delta).sum())
+
+
+def lineup_adjustment(lineup, team_id):
+    """Offense and defense change from lineup_parts(), split with part of the balance (LINEUP_SPLIT)."""
+    bpm, bal = lineup_parts(lineup, team_id)
+    return (bpm + LINEUP_SPLIT * bal) / 2, (bpm - LINEUP_SPLIT * bal) / 2
 
 
 def lineup_matchup(r_home, r_away, lg_o, lg_p, rest_adj, lineup, home_id, away_id):
