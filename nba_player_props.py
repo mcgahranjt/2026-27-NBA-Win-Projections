@@ -9,9 +9,9 @@ How it works:
   1. Per-minute rates. Each player's rate for every stat starts from his last two seasons
      (last season counts double), pulled toward the league average when he played few minutes.
      This season's games, weighted toward recent ones, take over as they come in.
-  2. Minutes. A preseason expectation (Version B's projected minutes, or last season's) blended
-     with this season's recent minutes, so role changes show up within a week or two. Each team's
-     active players are then fit to 240 minutes, so when someone is out his minutes go to teammates.
+  2. Minutes. Each player's recent minutes per team game (a game he sat out counts as zero), plus a
+     little of his preseason role. The 11 players with the most expected minutes share exactly 240,
+     so when someone is out his minutes go to teammates. The spreads use the same minutes.
   3. Who's playing. Out and Doubtful players come from ESPN's public injury feed (which follows the
      teams' official reports). data/injury_overrides.csv lets you mark anyone Out or Active by hand.
   4. Game context, reused from the team ratings (nothing is re-estimated here):
@@ -25,7 +25,7 @@ How it works:
        - lopsided games: starters lose some minutes when the projected margin is over 10
   5. Ranges. Each player's game is simulated 4,000 times (minutes vary, then each stat varies
      around its expected value), which gives medians, 10th-90th percentile ranges and
-     double-double odds. Projections assume the player plays (props are voided if he doesn't).
+     double-double odds.
 
 Run nba_power_ratings.py first on the same day so the team ratings are current.
 
@@ -73,12 +73,14 @@ RATE_HALF_LIFE = 45        # days
 MIN_PRIOR_GAMES = 1        # the preseason minutes expectation counts as 1 game (5 tested worse on 2026-27, Nov 2)
 MIN_HALF_LIFE = 15         # days; minutes react to role changes faster than rates
 PART_PRIOR_GAMES = 3       # same idea for how often a player gets into games
-UNKNOWN_MPG = 10.0
+UNKNOWN_MPG = 10.0         # used by minutes_baseline() only
 TEAM_MINUTES = 240
-ACTIVE_LIMIT = 13          # NBA teams dress 13 players; the 13 with the most expected minutes are active
+ACTIVE_LIMIT = 11          # the 11 players with the most expected minutes share the 240; teams have used 11.0 per
+                           # game, and 11 had the smallest minutes error of 9-13 (44 days, Nov 8 - Dec 29)
 MAX_MIN = 42               # hard cap on anyone's projected minutes
-REDIST_CAP = 38            # extra minutes from injuries can't push a player past 38 (or 1 over his norm)
-MIN_TO_SHOW = 6            # players projected under 6 minutes are left out of the output
+FILL_CAP = 34              # covering for missing teammates can't push a player past 34 (or 1 over his own expected minutes);
+                           # without it, players projected over 38 averaged 32.9 (44 days, Nov 8 - Dec 29)
+REDIST_CAP = 38            # used by allocate() only: extra minutes from injuries can't push a player past 38 (or 1 over his norm)
 NO_SHOW_TEAM_GAMES = 2     # players with no appearances this season are left out once their team has played this many
                            # games (unless on the injury report, e.g. Day-To-Day, or set Active in the overrides)
 DEPTH_WEIGHT = 0.5         # when a team has more minutes than 240, half the cut comes off the end of the
@@ -258,6 +260,7 @@ def minutes_baseline(players, log, prev1, vb, as_of):
     """
     Minutes per game when he plays (baseline) and how often he plays (participation),
     each a preseason expectation blended with this season, weighted toward recent games.
+    Used only by backtest_minutes.py; the projections use expected_minutes().
     """
     p = players.copy()
     prior = p.key.map(vb) if vb is not None else pd.Series(np.nan, index=p.index)
@@ -291,6 +294,7 @@ def minutes_baseline(players, log, prev1, vb, as_of):
 def allocate(team):
     """
     Fit one team's active players to 240 minutes; returns minutes if he plays.
+    Used only by backtest_minutes.py; the projections use fit_to_240().
     Short of 240, everyone scales up. Over 240, the even cut is blended with Version B's depth
     chart, so starters keep more of their minutes and the end of the bench gives up more.
     """
@@ -316,19 +320,18 @@ def allocate(team):
     return np.minimum((1 - DEPTH_WEIGHT) * even + DEPTH_WEIGHT * depth, cap)
 
 
-def blowout(mins, part, margin):
+def blowout(mins, margin):
     """Shift some starter minutes to the bench when the projected margin is large."""
     cut = BLOWOUT_PER_PT * max(0.0, abs(margin) - BLOWOUT_START)
     if cut == 0:
         return mins
     starters = mins >= STARTER_MIN
-    freed = (mins[starters] * cut * part[starters]).sum()
+    freed = (mins[starters] * cut).sum()
     out = mins.copy()
     out[starters] *= 1 - cut
     bench = ~starters
     if bench.any():
-        exp = out[bench] * part[bench]
-        out[bench] += freed * exp / exp.sum() / part[bench].clip(min=0.05)
+        out[bench] += freed * out[bench] / out[bench].sum()
     return np.minimum(out, MAX_MIN)
 
 
@@ -392,12 +395,14 @@ def bpm_balance():
 
 
 # ---------------------------------------------------------------- lineups
-def expected_minutes(players, log, vb, day, tid_of):
+def expected_minutes(players, log, prev1, vb, day, tid_of):
     """
     Each player's expected minutes per team game: his recent minutes in his team's games (weighted
     toward recent ones, MIN_HALF_LIFE), where a game he didn't play counts as 0 unless he was listed
     Out that day, blended with MIN_PRIOR_GAMES games of his preseason role (Version B's minutes per
-    team game). A player who joined mid-season counts only games since his first one for the team.
+    team game, or last season's if Version B doesn't have him; none if he has neither). A player who
+    joined from another team counts only games since his first one for this team; anyone else counts
+    all of them, so a deep reserve's first appearance doesn't make him look like a regular.
     """
     hist = injury_history()
     out_days = set(zip(hist.key, hist.date))
@@ -407,13 +412,16 @@ def expected_minutes(players, log, vb, day, tid_of):
     w_min = (on.w * on.MIN).groupby([on.TEAM_ID, on.PLAYER_ID]).sum()
     first = on.groupby(["TEAM_ID", "PLAYER_ID"]).GAME_DATE.min()
     vb_team = vb.TEAM_NAME.map(tid_of) if vb is not None else pd.Series(dtype=float)
+    vb_min = vb.team_mpg if vb is not None else pd.Series(dtype=float)
+    last_min = prev1.groupby("PLAYER_ID").MIN.sum() / V.GAMES
+    teams_played = log.groupby("PLAYER_ID").TEAM_ID.nunique()
     out = []
     for p in players.itertuples():
-        on_vb = vb_team.get(p.key) == p.TEAM_ID
-        prior = vb.team_mpg.get(p.key, p.prior_mpg) if vb is not None and p.key in vb.index else p.prior_mpg
+        prior = vb_min.get(p.key, last_min.get(p.PLAYER_ID, 0.0))
+        joined = vb_team.get(p.key, p.TEAM_ID) != p.TEAM_ID or teams_played.get(p.PLAYER_ID, 0) > 1
         t = team_games[team_games.TEAM_ID == p.TEAM_ID]
         f = first.get((p.TEAM_ID, p.PLAYER_ID), pd.NaT)
-        if not on_vb:
+        if joined:
             t = t[t.GAME_DATE >= f] if pd.notna(f) else t.iloc[0:0]
         t = t.loc[np.array([(p.key, d) not in out_days for d in t.GAME_DATE], dtype=bool)]
         out.append((w_min.get((p.TEAM_ID, p.PLAYER_ID), 0.0) + MIN_PRIOR_GAMES * prior) / (t.w.sum() + MIN_PRIOR_GAMES))
@@ -421,11 +429,16 @@ def expected_minutes(players, log, vb, day, tid_of):
 
 
 def fit_to_240(e):
-    """Scale a team's expected minutes to 240 in all, with no one over MAX_MIN."""
-    e = e.astype(float).copy()
-    for _ in range(5):
-        e = np.minimum(e * TEAM_MINUTES / max(e.sum(), 1e-9), MAX_MIN)
-    return e
+    """Scale a team's expected minutes to 240 in all, with no one over his cap (FILL_CAP)."""
+    e = e.astype(float)
+    cap = np.minimum(np.maximum(FILL_CAP, e + 1), MAX_MIN)
+    if cap[e > 0].sum() < TEAM_MINUTES:      # too few players for that cap
+        cap = np.full(len(e), float(MAX_MIN))
+    lo, hi = 0.0, 100.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if np.minimum(e * mid, cap).sum() < TEAM_MINUTES else (lo, mid)
+    return np.minimum(e * hi, cap)
 
 
 def team_lineups(day, team_ids, log, inj, prev1, vb):
@@ -433,7 +446,7 @@ def team_lineups(day, team_ids, log, inj, prev1, vb):
     Shared by the props and the game projections (nba_power_ratings.py).
     Returns (players, lineup, no_show):
       players - each team's active players (at most ACTIVE_LIMIT) and its Out players, with status,
-                expected minutes (exp_min) and minutes if he plays (MIN; 0 if out)
+                and expected minutes (exp_min; adds up to 240 per team, 0 if out)
       lineup  - everyone who plays for these teams or helped build their ratings, with today's expected
                 minutes and the minutes the team rating already assumes, for lineup_adjustment()
       no_show - players left out because they haven't played while their team has
@@ -441,7 +454,6 @@ def team_lineups(day, team_ids, log, inj, prev1, vb):
     players = current_players()
     players = players[players.TEAM_ID.isin(team_ids)].copy()
     players["key"] = players.PLAYER_NAME.map(name_key)
-    players = minutes_baseline(players, log, prev1, vb.proj_mpg if vb is not None else None, day)
     players["status"] = players.key.map(inj.status).fillna("")
     players["out"] = players.key.map(inj.out).fillna(False).astype(bool)
     # not in the rotation (or hurt without being listed): no games for anyone this season while his team has played
@@ -452,18 +464,14 @@ def team_lineups(day, team_ids, log, inj, prev1, vb):
     players = players[~no_show].copy()
 
     # today's expected minutes: recent minutes per team game (a game he sat out counts as 0 unless he
-    # was listed Out that day), only the top ACTIVE_LIMIT players dress, and they're fit to 240
+    # was listed Out that day), only the top ACTIVE_LIMIT players play, and they're fit to 240
     tid_of = S.load_teams().set_index("TEAM_NAME").TEAM_ID
-    players["e0"] = expected_minutes(players, log, vb, day, tid_of)
+    players["e0"] = expected_minutes(players, log, prev1, vb, day, tid_of)
     rank = players[~players.out].groupby("TEAM_ID").e0.rank(ascending=False, method="first")
     players["active"] = (~players.out) & players.index.isin(rank[rank <= ACTIVE_LIMIT].index)
     players["exp_min"] = 0.0
     for _, t in players[players.active].groupby("TEAM_ID"):
         players.loc[t.index, "exp_min"] = fit_to_240(t.e0.to_numpy())
-    # minutes if he plays (used by the player stat projections), among the same active players
-    players["MIN"] = 0.0
-    for _, t in players[players.active].groupby("TEAM_ID"):
-        players.loc[t.index, "MIN"] = allocate(t)
 
     # minutes each player has in his team's rating: the preseason lineup (Version B, counted as
     # PRIOR_GAMES games) blended with real games, weighted toward recent ones like the ratings are
@@ -597,11 +605,9 @@ def main():
             t = players[(players.TEAM_ID == tid) & ~players.out].copy()
             if t.empty:
                 continue
-            mins = blowout(t.MIN.to_numpy(), t.part.to_numpy(), margin)
-            t["MIN"] = mins
-            exp_min = mins * t.part.to_numpy()
+            t["MIN"] = blowout(t.exp_min.to_numpy(), margin)
             pace_f = m["poss"] / team_r.pace_abs
-            raw_pts = (t.PTS * exp_min).sum()
+            raw_pts = (t.PTS * t.MIN).sum()
             score_f = float(np.clip(pts / raw_pts, 0.8, 1.25)) if raw_pts > 0 else 1.0
             for s in STATS:
                 t[f"rate_{s}"] = t[s] * (score_f if s in SCORING else pace_f)
@@ -609,7 +615,6 @@ def main():
             t["team_proj_pts"] = pts
             rows.append(t)
     proj = pd.concat(rows, ignore_index=True)
-    proj = proj[(proj.MIN >= MIN_TO_SHOW) & ((proj.part >= 0.25) | (proj.status != ""))].reset_index(drop=True)
 
     sims = simulate(proj, rng)
     table = proj[["PLAYER_NAME", "Team", "Opp", "Home/Away", "status"]].rename(
@@ -654,7 +659,7 @@ def main():
         for r in no_show_list.itertuples():
             print(f"  {r.PLAYER_NAME} ({ABBR.get(r.TEAM_ID, r.TEAM_ID)})")
     label = f"Projections for {day_str}"
-    print(f"\n{label} (minutes and stats assume the player plays)\n")
+    print(f"\n{label} (each team's minutes add up to 240)\n")
     print(table.to_string(index=False))
     write_workbook(table, ranges, label)
     print(f"\nSaved results to ./{OUT_DIR}")
